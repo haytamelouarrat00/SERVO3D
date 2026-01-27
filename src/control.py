@@ -57,7 +57,7 @@ def compute_normalized_L(
     return L_normalized
 
 
-def velocity(current_features, desired_features, L, cam, lambda_gain=0.5):
+def compute_velocity(current_features, desired_features, L, cam, lambda_gain=0.5):
     current_features = normalize_pixels(cam, current_features)
     desired_features = normalize_pixels(cam, desired_features)
     err_norm, error = compute_error(current_features, desired_features)

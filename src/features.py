@@ -1,6 +1,7 @@
 import numpy as np
 import cv2
 import matplotlib.pyplot as plt
+from rich import print
 
 
 def correspond(img1, img2):
@@ -152,6 +153,94 @@ def filter_by_reprojection_error(
     return filtered_kp1, filtered_kp2, filtered_matches
 
 
+def select_non_collinear_matches(kp1, kp2, matches, threshold=50.0):
+    """
+    Remove collinear matches to ensure points are in general position.
+
+    Args:
+        kp1: Keypoints from image 1
+        kp2: Keypoints from image 2
+        matches: Match objects
+        threshold: Minimum area threshold for triangle formed by any 3 points
+                  (in pixels squared). Points forming smaller triangles are
+                  considered collinear.
+
+    Returns:
+        filtered_kp1: Non-collinear keypoints from image 1
+        filtered_kp2: Non-collinear keypoints from image 2
+        filtered_matches: Non-collinear matches
+    """
+    if len(matches) < 3:
+        return kp1, kp2, matches
+
+    # Extract point coordinates
+    pts1 = np.array([kp1[m.queryIdx].pt for m in matches])
+    pts2 = np.array([kp2[m.trainIdx].pt for m in matches])
+
+    # Check both image 1 and image 2 points for collinearity
+    def are_points_collinear(points, threshold):
+        """Check if points are collinear using triangle area method."""
+        n = len(points)
+        if n < 3:
+            return False
+
+        # Check all combinations of 3 points
+        for i in range(n - 2):
+            for j in range(i + 1, n - 1):
+                for k in range(j + 1, n):
+                    # Compute area of triangle using cross product
+                    p1, p2, p3 = points[i], points[j], points[k]
+
+                    # Area = 0.5 * |cross product|
+                    v1 = p2 - p1
+                    v2 = p3 - p1
+                    area = 0.5 * abs(v1[0] * v2[1] - v1[1] * v2[0])
+
+                    if area < threshold:
+                        return True, (i, j, k)
+
+        return False, None
+
+    # Iteratively remove collinear points
+    filtered_indices = list(range(len(matches)))
+
+    while len(filtered_indices) >= 3:
+        current_pts1 = pts1[filtered_indices]
+        current_pts2 = pts2[filtered_indices]
+
+        # Check collinearity in both images
+        collinear1, triplet1 = are_points_collinear(current_pts1, threshold)
+        collinear2, triplet2 = are_points_collinear(current_pts2, threshold)
+
+        if not collinear1 and not collinear2:
+            break
+
+        # Remove the point that creates collinearity
+        # Choose the one with worst match quality (highest distance)
+        if collinear1:
+            triplet = triplet1
+        else:
+            triplet = triplet2
+
+        # Find which of the 3 collinear points has the worst match
+        worst_idx = max(
+            triplet, key=lambda idx: matches[filtered_indices[idx]].distance
+        )
+        filtered_indices.pop(worst_idx)
+
+    # Build filtered results
+    if len(filtered_indices) < 3:
+        return [], [], []
+
+    filtered_kp1 = [kp1[matches[i].queryIdx] for i in filtered_indices]
+    filtered_kp2 = [kp2[matches[i].trainIdx] for i in filtered_indices]
+    filtered_matches = [
+        cv2.DMatch(idx, idx, matches[i].distance)
+        for idx, i in enumerate(filtered_indices)
+    ]
+
+    return filtered_kp1, filtered_kp2, filtered_matches
+
 def plot_matches(img1, kp1, img2, kp2, matches):
     img1_cv = np.asarray(img1)
     img2_cv = np.asarray(img2)
@@ -180,32 +269,93 @@ def plot_matches(img1, kp1, img2, kp2, matches):
     plt.tight_layout()
     plt.show()
 
+def select_spatially_diverse_matches(kp1, kp2, matches, img_width, img_height, k=4):
+    """
+    Select k matches. If k=4, ensures spatial diversity using 2x2 grid.
+    Otherwise, selects top k by distance.
+    """
+    if len(matches) < k:
+        return [], [], []
+
+    if k == 4:
+        # Divide image into 2x2 grid
+        bins = [[] for _ in range(4)]
+
+        for i, match in enumerate(matches):
+            pt = kp1[match.queryIdx].pt
+
+            # Determine which quadrant
+            bin_x = 0 if pt[0] < img_width / 2 else 1
+            bin_y = 0 if pt[1] < img_height / 2 else 1
+            bin_idx = bin_y * 2 + bin_x
+
+            bins[bin_idx].append((i, match.distance))
+
+        # Get best match from each quadrant
+        selected_indices = []
+        for bin_matches in bins:
+            if bin_matches:
+                best_idx = min(bin_matches, key=lambda x: x[1])[0]
+                selected_indices.append(best_idx)
+
+        if len(selected_indices) < 4:
+            # Fallback: not enough spatial diversity, just take best 4
+            sorted_matches = sorted(enumerate(matches), key=lambda x: x[1].distance)
+            selected_indices = [i for i, _ in sorted_matches[:4]]
+    else:
+        # Simple top-k selection
+        sorted_matches = sorted(enumerate(matches), key=lambda x: x[1].distance)
+        selected_indices = [i for i, _ in sorted_matches[:k]]
+
+    new_kp1 = [kp1[matches[idx].queryIdx] for idx in selected_indices]
+    new_kp2 = [kp2[matches[idx].trainIdx] for idx in selected_indices]
+    new_matches = [
+        cv2.DMatch(i, i, matches[idx].distance)
+        for i, idx in enumerate(selected_indices)
+    ]
+
+    return new_kp1, new_kp2, new_matches
+
+
+
 
 def full_pipeline(
     cam,
-    ref,
-    tgt,
-    ref_depth,
-    tgt_depth,
-    pose_ref,
-    pose_tgt,
+    desired_view,
+    current_view,
+    desired_depth,
+    current_depth,
+    desired_pose,
+    current_pose,
     reproj_threshold=200.0,
+    num_features=4,
 ):
-    kpts1, kpts2, correspondences = correspond(ref, tgt)
+    kpts1, kpts2, correspondences = correspond(desired_view, current_view)
 
     fkpts1, fkpts2, filtered_matches = filter_by_reprojection_error(
         cam,
-        pose_ref,
-        pose_tgt,
+        desired_pose,
+        current_pose,
         kpts1,
         kpts2,
         correspondences,
-        ref_depth,
+        desired_depth,
         reproj_threshold,
     )
 
     ransac_filtered = filter_matches_ransac(fkpts1, fkpts2, filtered_matches)
 
-    best_kp1, best_kp2, best_matches = select_best_4(fkpts1, fkpts2, ransac_filtered)
+    # Sort by distance first and limit to avoid performance issues with collinearity check
+    ransac_filtered.sort(key=lambda m: m.distance)
+    candidate_matches = ransac_filtered[:50]
+
+    # Filter collinearity
+    non_col_kp1, non_col_kp2, non_col_matches = select_non_collinear_matches(
+        fkpts1, fkpts2, candidate_matches, threshold=300.0
+    )
+    
+    best_kp1, best_kp2, best_matches = select_spatially_diverse_matches(
+        non_col_kp1, non_col_kp2, non_col_matches, cam.width, cam.height, k=num_features
+    )
 
     return best_kp1, best_kp2, best_matches

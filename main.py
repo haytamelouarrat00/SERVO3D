@@ -10,7 +10,7 @@ from rich import print
 from src.scene import SceneLoader
 from src.camera import Camera
 from src.features import full_pipeline, get_relative_transform
-from src.control import compute_current_L, velocity
+from src.control import compute_current_L, compute_velocity
 
 
 def save_simulation_gif(frames, filename="simulation.gif", fps=10):
@@ -28,6 +28,8 @@ def run_ibvs_simulation(
     max_iterations=500,
     error_threshold=1.0,
     dt=0.1,
+    num_correspondences=4,
+    update_kpts=None,
     debug=False,
 ):
     loader = SceneLoader(glb_filename)
@@ -48,7 +50,7 @@ def run_ibvs_simulation(
     initial_view = cam.get_view(render)
     initial_depth = cam.capture_depth(render)
 
-    kpts_desired, kpts_initial, correspondences = full_pipeline(
+    kpts_desired, _, _ = full_pipeline(
         cam,
         desired_view,
         initial_view,
@@ -56,20 +58,22 @@ def run_ibvs_simulation(
         initial_depth,
         desired_pose,
         initial_pose,
+        num_features=num_correspondences,
     )
 
-    if len(kpts_desired) < 4:
+    if len(kpts_desired) < num_correspondences:
         raise RuntimeError(
             f"Not enough feature matches found: {len(kpts_desired)}. "
-            "Need at least 4 for IBVS. Try adjusting poses or scene."
+            f"Need at least {num_correspondences} for IBVS. Try adjusting poses or scene."
         )
+
+    # Use only the specified number of correspondences
+    kpts_desired = kpts_desired[:num_correspondences]
 
     desired_points_3d, desired_pixels = cam.backproject_points(
         kpts_desired, desired_depth
     )
 
-    # Compute initial current_pixels by projecting desired_points_3d into initial frame
-    # (consistent with how it's done in the loop)
     R_rel, t_rel = get_relative_transform(desired_pose, initial_pose)
     current_points_3d = []
     current_pixels = []
@@ -82,7 +86,7 @@ def run_ibvs_simulation(
     current_points_3d = np.array(current_points_3d)
     current_pixels = np.array(current_pixels)
 
-    # Update Z values from depth map (same as loop does)
+    # Update Z values from depth map
     initial_depth_arr = np.asarray(initial_depth)
     for i, pixel in enumerate(current_pixels):
         u, v = int(round(pixel[0])), int(round(pixel[1]))
@@ -92,8 +96,8 @@ def run_ibvs_simulation(
                 current_points_3d[i] = cam.backproject(pixel, depth)
 
     L = compute_current_L(current_points_3d)
-    v, err_norm = velocity(current_pixels, desired_pixels, L, cam)
-
+    v, err_norm = compute_velocity(current_pixels, desired_pixels, L, cam)
+    velocity_norm = np.linalg.norm(v)
     trajectory = [initial_pose.copy()]
     errors = [err_norm]
     velocities = [v.copy()]
@@ -130,7 +134,7 @@ def run_ibvs_simulation(
     iteration = 0
     converged = False
 
-    while err_norm > error_threshold and iteration < max_iterations:
+    while err_norm > error_threshold and iteration < max_iterations and velocity_norm > 5e-2:
         iteration += 1
 
         new_pose = cam.apply_velocity(v, dt=dt)
@@ -140,54 +144,101 @@ def run_ibvs_simulation(
         current_view = cam.get_view(render)
         current_depth = cam.capture_depth(render)
         views.append(current_view.copy())
+        
+        re_detected = False
+        if update_kpts is not None and iteration % update_kpts == 0:
+            kpts_desired_new, kpts_current_new, _ = full_pipeline(
+                cam,
+                desired_view,
+                current_view,
+                desired_depth,
+                current_depth,
+                desired_pose,
+                new_pose,
+                num_features=num_correspondences,
+            )
 
-        current_pixels_projected = []
-        current_points_3d_updated = []
+            if len(kpts_desired_new) >= num_correspondences:
+                # Use only the specified number of correspondences
+                kpts_desired_new = kpts_desired_new[:num_correspondences]
+                kpts_current_new = kpts_current_new[:num_correspondences]
 
-        R_rel, t_rel = get_relative_transform(desired_pose, new_pose)
+                desired_points_3d, desired_pixels = cam.backproject_points(
+                    kpts_desired_new, desired_depth
+                )
 
-        for i, point_3d_desired in enumerate(desired_points_3d):
-            point_3d_current = R_rel @ point_3d_desired + t_rel
-            pixel_projected = cam.project(point_3d_current)
+                # Update current points from new keypoints
+                current_depth_arr = np.asarray(current_depth)
+                current_points_3d = []
+                current_pixels = []
+                for kpt in kpts_current_new:
+                    pt = kpt.pt
+                    u, v_coord = int(round(pt[0])), int(round(pt[1]))
+                    if 0 <= u < cam.width and 0 <= v_coord < cam.height:
+                        depth = current_depth_arr[v_coord, u]
+                        if np.isfinite(depth) and depth > 0:
+                            current_pixels.append(pt)
+                            current_points_3d.append(cam.backproject(pt, depth))
+                current_points_3d = np.array(current_points_3d)
+                current_pixels = np.array(current_pixels)
 
-            if pixel_projected is not None:
-                u, v = pixel_projected
-                if 0 <= u < cam.width and 0 <= v < cam.height:
-                    current_pixels_projected.append(pixel_projected)
-                    current_points_3d_updated.append(point_3d_current)
-                else:
-                    current_pixels_projected.append(pixel_projected)
-                    current_points_3d_updated.append(point_3d_current)
+                re_detected = True
+                if debug:
+                    print(f"[yellow]Re-detected {len(kpts_desired_new)} keypoints at iteration {iteration}[/yellow]")
             else:
-                current_pixels_projected.append(desired_pixels[i])
-                current_points_3d_updated.append(point_3d_desired)
+                if debug:
+                    print(f"[yellow]Keypoint re-detection found only {len(kpts_desired_new)} matches, keeping previous[/yellow]")
 
-        current_pixels = np.array(current_pixels_projected)
-        current_points_3d = np.array(current_points_3d_updated)
+        if not re_detected:
+            # Standard projection-based tracking
+            current_pixels_projected = []
+            current_points_3d_updated = []
 
-        current_depth_arr = np.asarray(current_depth)
-        current_depths = []
-        for pixel in current_pixels:
-            u, v = int(round(pixel[0])), int(round(pixel[1]))
-            if 0 <= u < cam.width and 0 <= v < cam.height:
-                depth = current_depth_arr[v, u]
-                if np.isfinite(depth) and depth > 0:
-                    current_depths.append(depth)
+            R_rel, t_rel = get_relative_transform(desired_pose, new_pose)
+
+            for i, point_3d_desired in enumerate(desired_points_3d):
+                point_3d_current = R_rel @ point_3d_desired + t_rel
+                pixel_projected = cam.project(point_3d_current)
+
+                if pixel_projected is not None:
+                    u, v_coord = pixel_projected
+                    if 0 <= u < cam.width and 0 <= v_coord < cam.height:
+                        current_pixels_projected.append(pixel_projected)
+                        current_points_3d_updated.append(point_3d_current)
+                    else:
+                        current_pixels_projected.append(pixel_projected)
+                        current_points_3d_updated.append(point_3d_current)
+                else:
+                    current_pixels_projected.append(desired_pixels[i])
+                    current_points_3d_updated.append(point_3d_desired)
+
+            current_pixels = np.array(current_pixels_projected)
+            current_points_3d = np.array(current_points_3d_updated)
+
+            current_depth_arr = np.asarray(current_depth)
+            current_depths = []
+            for pixel in current_pixels:
+                u, v = int(round(pixel[0])), int(round(pixel[1]))
+                if 0 <= u < cam.width and 0 <= v_coord < cam.height:
+                    depth = current_depth_arr[v, u]
+                    if np.isfinite(depth) and depth > 0:
+                        current_depths.append(depth)
+                    else:
+                        current_depths.append(current_points_3d[len(current_depths)][2])
                 else:
                     current_depths.append(current_points_3d[len(current_depths)][2])
-            else:
-                current_depths.append(current_points_3d[len(current_depths)][2])
 
-        for i, depth in enumerate(current_depths):
-            current_points_3d[i] = cam.backproject(current_pixels[i], depth)
+            for i, depth in enumerate(current_depths):
+                current_points_3d[i] = cam.backproject(current_pixels[i], depth)
 
         L = compute_current_L(current_points_3d)
-        v, err_norm = velocity(current_pixels, desired_pixels, L, cam)
+        v, err_norm = compute_velocity(current_pixels, desired_pixels, L, cam)
+        velocity_norm = np.linalg.norm(v)
         errors.append(err_norm)
         velocities.append(v.copy())
 
         ax_view.clear()
-        ax_view.imshow(cv2.cvtColor(current_view, cv2.COLOR_BGR2RGB))
+        ax_view.imshow(current_view)
         current_pixels_arr = np.array(current_pixels)
         desired_pixels_arr = np.array(desired_pixels)
         ax_view.scatter(
@@ -276,7 +327,6 @@ def run_ibvs_simulation(
             label="Current",
         )
 
-        # Set equal aspect ratio for 3D plot
         all_pts = np.vstack([traj_array[:, :3], [desired_pose[:3]], [initial_pose[:3]]])
         max_range = np.max(np.ptp(all_pts, axis=0)) / 2
         mid = np.mean(all_pts, axis=0)
@@ -337,20 +387,62 @@ def run_ibvs_simulation(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--debug", "-d", action="store_true")
+    parser.add_argument("--dynamic", action="store_true", help="Use dynamic IBVS")
+    parser.add_argument("--num_correspondences", "-n", type=int, default=None, help="Number of correspondences for modified IBVS")
     args = parser.parse_args()
 
     glb_filename = "data/modular_environment.glb"
-    desired_pose = [85.0, 120.0, -20.0, -0.0, 0.0, 0.0]
-    initial_pose = [0.0, 90.0, -20.0, -0.0, 0.0, 0.0]
+    
+    desired_pose = [300.0, 120.0, -50.0, -0.0, 0.0, 0.0]
+    initial_pose = [-100.0, 120.0, -50.0, -0.0, 0, 0.0]
 
-    results = run_ibvs_simulation(
-        glb_filename,
-        desired_pose,
-        initial_pose,
-        width=1280,
-        height=720,
-        max_iterations=500,
-        error_threshold=1e-3,
-        dt=0.1,
-        debug=args.debug,
-    )
+    num_corr = args.num_correspondences if args.num_correspondences is not None else 4
+    
+    if args.dynamic:
+        print(f"Running dynamic IBVS with {num_corr} correspondences")
+        results = run_ibvs_simulation(
+            glb_filename,
+            desired_pose,
+            initial_pose,
+            width=1280,
+            height=720,
+            max_iterations=500,
+            error_threshold=1e-2,
+            dt=0.1,
+            num_correspondences=num_corr,
+            update_kpts=5,
+            debug=args.debug,
+        )
+    elif args.num_correspondences is not None:
+        print(f"Running modified IBVS with {args.num_correspondences} correspondences")
+        results = run_ibvs_simulation(
+            glb_filename,
+            desired_pose,
+            initial_pose,
+            width=1280,
+            height=720,
+            max_iterations=500,
+            error_threshold=1e-2,
+            dt=0.1,
+            num_correspondences=args.num_correspondences,
+            update_kpts=None,
+            debug=args.debug,
+        )
+    else:
+        print("Running standard IBVS")
+        results = run_ibvs_simulation(
+            glb_filename,
+            desired_pose,
+            initial_pose,
+            width=1280,
+            height=720,
+            max_iterations=500,
+            error_threshold=1e-2,
+            dt=0.1,
+            num_correspondences=4,
+            update_kpts=None,
+            debug=args.debug,
+        )
+    # X axis
+    # desired_pose = [300.0, 120.0, -50.0, -0.0, 0.0, 0.0]
+    # initial_pose = [-100.0, 120.0, -50.0, -0.0, 0, 0.0]
