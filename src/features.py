@@ -2,6 +2,61 @@ import numpy as np
 import cv2
 import matplotlib.pyplot as plt
 from rich import print
+import sys
+import os
+
+# Add accelerated_features to path
+sys.path.append(
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "../accelerated_features"))
+)
+
+try:
+    from modules.xfeat import XFeat
+except ImportError:
+    XFeat = None
+
+_xfeat_instance = None
+
+
+def get_xfeat():
+    global _xfeat_instance
+    if _xfeat_instance is None and XFeat is not None:
+        _xfeat_instance = XFeat()
+    return _xfeat_instance
+
+
+def correspond_xfeat(img1, img2):
+    """
+    Find correspondences between two images using XFeat.
+    Returns keypoints and matches compatible with cv2.
+    """
+    img1_cv = np.asarray(img1)
+    img2_cv = np.asarray(img2)
+    # XFeat expects numpy arrays (H, W, C) or (H, W), not necessarily uint8, but handle conversion if needed.
+    # XFeat handles preprocessing internally.
+
+    xfeat = get_xfeat()
+    if xfeat is None:
+        print("XFeat not available.")
+        return [], [], []
+
+    # XFeat match_xfeat returns matched points (N, 2)
+    mkpts0, mkpts1 = xfeat.match_xfeat(img1_cv, img2_cv)
+
+    # Convert to cv2.KeyPoint and cv2.DMatch
+    # mkpts are numpy arrays of shape (N, 2)
+    if len(mkpts0) == 0:
+        return [], [], []
+
+    kp1 = [cv2.KeyPoint(x=float(pt[0]), y=float(pt[1]), size=1) for pt in mkpts0]
+    kp2 = [cv2.KeyPoint(x=float(pt[0]), y=float(pt[1]), size=1) for pt in mkpts1]
+
+    # Create matches assuming queryIdx matches trainIdx (since xfeat returns aligned points)
+    matches = [
+        cv2.DMatch(_queryIdx=i, _trainIdx=i, _distance=0.0) for i in range(len(mkpts0))
+    ]
+
+    return kp1, kp2, matches
 
 
 def correspond(img1, img2):
@@ -182,7 +237,7 @@ def select_non_collinear_matches(kp1, kp2, matches, threshold=50.0):
         """Check if points are collinear using triangle area method."""
         n = len(points)
         if n < 3:
-            return False
+            return False, None
 
         # Check all combinations of 3 points
         for i in range(n - 2):
@@ -241,6 +296,7 @@ def select_non_collinear_matches(kp1, kp2, matches, threshold=50.0):
 
     return filtered_kp1, filtered_kp2, filtered_matches
 
+
 def plot_matches(img1, kp1, img2, kp2, matches):
     img1_cv = np.asarray(img1)
     img2_cv = np.asarray(img2)
@@ -268,6 +324,7 @@ def plot_matches(img1, kp1, img2, kp2, matches):
     plt.axis("off")
     plt.tight_layout()
     plt.show()
+
 
 def select_spatially_diverse_matches(kp1, kp2, matches, img_width, img_height, k=4):
     """
@@ -317,31 +374,36 @@ def select_spatially_diverse_matches(kp1, kp2, matches, img_width, img_height, k
     return new_kp1, new_kp2, new_matches
 
 
-
-
 def full_pipeline(
     cam,
     desired_view,
     current_view,
-    desired_depth,
-    current_depth,
-    desired_pose,
-    current_pose,
+    desired_depth=None,
+    current_depth=None,
+    desired_pose=None,
+    current_pose=None,
     reproj_threshold=200.0,
     num_features=4,
 ):
     kpts1, kpts2, correspondences = correspond(desired_view, current_view)
 
-    fkpts1, fkpts2, filtered_matches = filter_by_reprojection_error(
-        cam,
-        desired_pose,
-        current_pose,
-        kpts1,
-        kpts2,
-        correspondences,
-        desired_depth,
-        reproj_threshold,
-    )
+    if (
+        desired_pose is not None
+        and current_pose is not None
+        and desired_depth is not None
+    ):
+        fkpts1, fkpts2, filtered_matches = filter_by_reprojection_error(
+            cam,
+            desired_pose,
+            current_pose,
+            kpts1,
+            kpts2,
+            correspondences,
+            desired_depth,
+            reproj_threshold,
+        )
+    else:
+        fkpts1, fkpts2, filtered_matches = kpts1, kpts2, correspondences
 
     ransac_filtered = filter_matches_ransac(fkpts1, fkpts2, filtered_matches)
 
@@ -353,7 +415,81 @@ def full_pipeline(
     non_col_kp1, non_col_kp2, non_col_matches = select_non_collinear_matches(
         fkpts1, fkpts2, candidate_matches, threshold=300.0
     )
-    
+
+    best_kp1, best_kp2, best_matches = select_spatially_diverse_matches(
+        non_col_kp1, non_col_kp2, non_col_matches, cam.width, cam.height, k=num_features
+    )
+
+    return best_kp1, best_kp2, best_matches
+
+
+def full_pipeline_xfeat(
+    cam,
+    desired_view,
+    current_view,
+    desired_depth=None,
+    current_depth=None,
+    desired_pose=None,
+    current_pose=None,
+    reproj_threshold=200.0,
+    num_features=4,
+):
+    """
+    Full feature matching and filtering pipeline using XFeat.
+
+    1. Match features between desired and current views using XFeat.
+    2. Filter matches based on 3D reprojection error (consistency with depth and pose) - IF poses available.
+    3. Filter matches using RANSAC (geometric consistency).
+    4. Filter matches to remove collinear points (for stability in pose estimation).
+    5. Select a spatially diverse subset of matches (e.g., 4 best spread out matches).
+
+    Args:
+        cam: Camera object.
+        desired_view: Target image.
+        current_view: Current image.
+        desired_depth: Depth map of target image (optional).
+        current_depth: Depth map of current image (optional).
+        desired_pose: Pose of target camera (optional).
+        current_pose: Pose of current camera (optional).
+        reproj_threshold: Threshold for reprojection error filtering.
+        num_features: Number of features to select.
+
+    Returns:
+        best_kp1: Filtered keypoints from desired view.
+        best_kp2: Filtered keypoints from current view.
+        best_matches: Final selected matches.
+    """
+    kpts1, kpts2, correspondences = correspond_xfeat(desired_view, current_view)
+
+    if (
+        desired_pose is not None
+        and current_pose is not None
+        and desired_depth is not None
+    ):
+        fkpts1, fkpts2, filtered_matches = filter_by_reprojection_error(
+            cam,
+            desired_pose,
+            current_pose,
+            kpts1,
+            kpts2,
+            correspondences,
+            desired_depth,
+            reproj_threshold,
+        )
+    else:
+        fkpts1, fkpts2, filtered_matches = kpts1, kpts2, correspondences
+
+    ransac_filtered = filter_matches_ransac(fkpts1, fkpts2, filtered_matches)
+
+    # Sort by distance first (though XFeat matches currently have 0 distance, this keeps structure)
+    ransac_filtered.sort(key=lambda m: m.distance)
+    candidate_matches = ransac_filtered[:50]
+
+    # Filter collinearity
+    non_col_kp1, non_col_kp2, non_col_matches = select_non_collinear_matches(
+        fkpts1, fkpts2, candidate_matches, threshold=300.0
+    )
+
     best_kp1, best_kp2, best_matches = select_spatially_diverse_matches(
         non_col_kp1, non_col_kp2, non_col_matches, cam.width, cam.height, k=num_features
     )

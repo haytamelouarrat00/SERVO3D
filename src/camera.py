@@ -1,3 +1,6 @@
+import sys
+import os
+import torch
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.cm as cm
@@ -12,8 +15,19 @@ class Camera:
         self.fov_deg = fov_deg
         self.intrinsics = o3d.camera.PinholeCameraIntrinsic()
         fov_rad = np.deg2rad(self.fov_deg)
-        self.fy = (height / 2.0) / np.tan(fov_rad / 2.0)
-        self.fx = self.fy
+
+        # focal length priority: width if width > height
+        if width > height:
+            self.fx = (width / 2.0) / np.tan(fov_rad / 2.0)
+            self.fy = self.fx
+            self.fov_vertical_deg = np.rad2deg(
+                2.0 * np.arctan((height / 2.0) / self.fy)
+            )
+        else:
+            self.fy = (height / 2.0) / np.tan(fov_rad / 2.0)
+            self.fx = self.fy
+            self.fov_vertical_deg = self.fov_deg
+
         self.cx, self.cy = width / 2.0 - 0.5, height / 2.0 - 0.5
         self.intrinsics.set_intrinsics(
             self.width, self.height, self.fx, self.fy, self.cx, self.cy
@@ -28,27 +42,21 @@ class Camera:
         """Converts 1x6 pose to eye, lookat, and up vectors used by the renderer"""
         x, y, z, rx, ry, rz = self.pose
 
-        cx, sx = np.cos(rx), np.sin(rx)
-        cy, sy = np.cos(ry), np.sin(ry)
-        cz, sz = np.cos(rz), np.sin(rz)
-
-        R_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
-        R_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-        R_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-
-        R = R_z @ R_y @ R_x
+        R = self.get_rotation_matrix()
 
         eye = np.array([x, y, z])
-        forward = R @ np.array([0, 0, -1])
+        # In our convention: +Z is forward, +X is right, +Y is down
+        forward = R @ np.array([0, 0, 1])
         lookat = eye + forward
-        up = R @ np.array([0, 1, 0])
+        # Up is -Y
+        up = R @ np.array([0, -1, 0])
 
         return eye, lookat, up
 
     def get_view(self, render):
         """Returns the current pose as a 1x6 array."""
         eye, lookat, up = self.get_view_vectors()
-        render.setup_camera(60.0, lookat, eye, up)
+        render.setup_camera(self.fov_vertical_deg, lookat, eye, up)
         return np.asarray(render.render_to_image())
 
     def capture_depth(self, renderer):
@@ -56,7 +64,7 @@ class Camera:
         Applies the current camera pose to the renderer and returns a depth map.
         """
         eye, lookat, up = self.get_view_vectors()
-        renderer.setup_camera(60.0, lookat, eye, up)
+        renderer.setup_camera(self.fov_vertical_deg, lookat, eye, up)
 
         # Render depth
         # z_in_view_space=True means the pixel values represent true distance (meters).
@@ -319,6 +327,60 @@ class Camera:
         self.pose = new_pose
 
         return new_pose
+
+    def estimate_depth_moge(self, image_rgb):
+        """
+        Estimates depth from an RGB image using MoGe model.
+
+        Args:
+            image_rgb: Numpy array (H, W, 3) containing RGB image.
+
+        Returns:
+            depth_map: Numpy array (H, W) containing estimated depth.
+        """
+        # Ensure MoGe is in path
+        moge_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "MoGe")
+        )
+        if moge_path not in sys.path:
+            sys.path.insert(0, moge_path)
+
+        try:
+            from moge.model.v2 import MoGeModel
+        except ImportError as e:
+            print(f"Error importing MoGe: {e}")
+            return None
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        if not hasattr(self, "_moge_model"):
+            # Load MoGe-2 ViT-L model with normal estimation as default
+            print("Loading MoGe model...")
+            try:
+                self._moge_model = (
+                    MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal")
+                    .to(device)
+                    .eval()
+                )
+            except Exception as e:
+                print(f"Failed to load MoGe model: {e}")
+                return None
+
+        # Prepare input
+        if image_rgb.dtype == np.uint8:
+            img_tensor = torch.from_numpy(image_rgb).float() / 255.0
+        else:
+            img_tensor = torch.from_numpy(image_rgb).float()
+            if img_tensor.max() > 1.0:
+                img_tensor /= 255.0
+
+        img_tensor = img_tensor.permute(2, 0, 1).to(device)
+
+        with torch.no_grad():
+            # infer expects (3, H, W)
+            output = self._moge_model.infer(img_tensor)
+
+        return output["depth"].cpu().numpy()
 
 
 # TODO: static kpts
